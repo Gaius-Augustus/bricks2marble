@@ -845,16 +845,3 @@ def test_annotate_maps_states():
         _annotate(_example_fasta(), predict_func=_example_predict)
     )
 
-
-@pytest.mark.parametrize("state_map", [None, list(range(15))])
-def test_annotate_genome_logs_state_map_only_if_given(tmp_path, state_map):
-    annotate_genome(
-        fasta=_write_fasta(tmp_path / "genome.fa"),
-        predict_func=_one_gene_predict,
-        output=tmp_path / "out.gtf",
-        T_max=100,
-        min_sequence_size=None,
-        state_map=state_map,
-    )
-    log = (tmp_path / "out.log").read_text()
-    assert ("state map: [0, 1, 2," in log) == (state_map is not None)

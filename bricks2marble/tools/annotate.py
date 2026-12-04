@@ -696,9 +696,6 @@ def annotate_genome(
         f"repredict exons near boundaries: {log_reab}",
         f"postprocessing: {postprocess is not None}",
     ]
-    if state_map is not None:
-        state_map = np.asarray(state_map)
-        config_log += [f"state map: {state_map.tolist()}"]
     if log_config is not None:
         config_log += log_config
     log_it("> " + "\n> ".join(config_log) + "\n", extra={"timer": False})
