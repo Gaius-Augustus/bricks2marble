@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from ..io import iterate_sequences
 from ..log import log_it, setup_logging
 from ..struct import CDS, Annotation, Fasta, Gene, Sequence, Transcript
+from ..struct import spliced_stop
 from .types import allowed, convert
 
 HMM_STATE_AGGREGATION = np.array([
@@ -35,32 +36,6 @@ HMM_STATE_AGGREGATION = np.array([
     [0., 0., 0., 0., 1.],  # Stop
 ])
 
-HMM_STATE_AGGREGATION_SPLICEDSTOP = np.array([
-    [1., 0., 0., 0., 0.],  # IR
-    [0., 1., 0., 0., 0.],  # I0
-    [0., 1., 0., 0., 0.],  # I1
-    [0., 1., 0., 0., 0.],  # I2
-    [0., 1., 0., 0., 0.],  # I3
-    [0., 1., 0., 0., 0.],  # I4
-    [0., 1., 0., 0., 0.],  # I5
-    [0., 0., 1., 0., 0.],  # E0
-    [0., 0., 0., 1., 0.],  # E1
-    [0., 0., 0., 0., 1.],  # E2
-    [0., 0., 1., 0., 0.],  # Start
-    [0., 0., 0., 1., 0.],  # EI0
-    [0., 0., 0., 0., 1.],  # EI1
-    [0., 0., 1., 0., 0.],  # EI2
-    [0., 0., 1., 0., 0.],  # EI3
-    [0., 0., 0., 1., 0.],  # EI4
-    [0., 0., 0., 1., 0.],  # EI5
-    [0., 0., 0., 0., 1.],  # IE0
-    [0., 0., 1., 0., 0.],  # IE1
-    [0., 0., 0., 1., 0.],  # IE2
-    [0., 0., 0., 1., 0.],  # IE3
-    [0., 0., 0., 0., 1.],  # IE4
-    [0., 0., 0., 0., 1.],  # IE5
-    [0., 0., 0., 0., 1.],  # Stop
-])
 
 class Region(BaseModel):
     """Marks a consecutive strip of nucleotides on one strand of a
@@ -82,13 +57,13 @@ def _split_regions(
     no_spliced_stop: bool = False,
 ) -> list[Region]:
     """Splits a sequence of HMM states into a sequence of regions
-    "intergenic", "intron" or "CDS".
+    "intergenic", "intron" or "CDS". With `no_spliced_stop`, the states
+    are those of the spliced stop model.
     """
     arr = np.array(encoded_labels)
-    if not no_spliced_stop:
-        arr = HMM_STATE_AGGREGATION.argmax(1)[arr]
-    else:
-        arr = HMM_STATE_AGGREGATION_SPLICEDSTOP.argmax(1)[arr]
+    if no_spliced_stop:
+        arr = spliced_stop.state_map()[arr]
+    arr = HMM_STATE_AGGREGATION.argmax(1)[arr]
     arr[(arr > 1)] = 2
     change_points = np.where(np.diff(arr) != 0)[0]
     start_points = np.insert(change_points + 1, 0, 0)
@@ -175,34 +150,26 @@ def _find_mismatches(
     exon_at_boundary: int | None = None,
     no_spliced_stop: bool = False,
 ) -> np.ndarray:
-    if not no_spliced_stop:
+    # copies of a state in the spliced stop model are noncoding or exon
+    # like the standard state they copy, but disagree with it at a
+    # boundary as they emit different codons
+    states = spliced_stop.state_map()[pred] if no_spliced_stop else pred
+    mask = np.logical_or(
+        pred[:-1, -1] != pred[1:, 0],
+        ~np.isin(states[:-1, -1], [0, 1, 2, 3]),
+    )
+    if exon_at_boundary is not None:
         mask = np.logical_or(
-            pred[:-1, -1] != pred[1:, 0],
-            ~np.isin(pred[:-1, -1], [0, 1, 2, 3]),
+            mask,
+            np.any(
+                np.isin(states[:-1, -exon_at_boundary:], [4, 5, 6]),
+                axis=-1,
+            ),
         )
-        if exon_at_boundary is not None:
-            mask = np.logical_or(
-                mask,
-                np.any(np.isin(pred[:-1, -exon_at_boundary:], [4, 5, 6]), axis=-1),
-            )
-            mask = np.logical_or(
-                mask,
-                np.any(np.isin(pred[1:, :exon_at_boundary], [4, 5, 6]), axis=-1),
-            )
-    else:
         mask = np.logical_or(
-            pred[:-1, -1] != pred[1:, 0],
-            ~np.isin(pred[:-1, -1], [0, 1, 2, 3,4,5,6]),
+            mask,
+            np.any(np.isin(states[1:, :exon_at_boundary], [4, 5, 6]), axis=-1),
         )
-        if exon_at_boundary is not None:
-            mask = np.logical_or(
-                mask,
-                np.any(np.isin(pred[:-1, -exon_at_boundary:], [7, 8, 9]), axis=-1),
-            )
-            mask = np.logical_or(
-                mask,
-                np.any(np.isin(pred[1:, :exon_at_boundary], [7, 8, 9]), axis=-1),
-            )
     return np.where(mask)[0]
 
 
@@ -287,14 +254,16 @@ def _annotate(
         if labels_fwd is not None:
             mis_fwd = _find_mismatches(
                 labels_fwd[shift:shift+seq.N, :],
-                exon_at_boundary=exon_at_boundary, no_spliced_stop = no_spliced_stop,
+                exon_at_boundary=exon_at_boundary,
+                no_spliced_stop=no_spliced_stop,
             ) + shift
         else:
             mis_fwd = np.array([])
         if labels_bwd is not None:
             mis_bwd = _find_mismatches(
                 labels_bwd[shift:shift+seq.N, :],
-                exon_at_boundary=exon_at_boundary, no_spliced_stop = no_spliced_stop,
+                exon_at_boundary=exon_at_boundary,
+                no_spliced_stop=no_spliced_stop,
             ) + shift
         else:
             mis_bwd = np.array([])
@@ -405,7 +374,8 @@ def _annotate(
         if labels_fwd is not None:
             regions = _split_regions(
                 labels_fwd[shift:shift+seq.N, :].flatten()[:seq.size],
-                strand="+", no_spliced_stop = no_spliced_stop,
+                strand="+",
+                no_spliced_stop=no_spliced_stop,
             )
             if seq.name not in entries_fwd: entries_fwd[seq.name] = []
             entries_fwd[seq.name] += _transcripts_from_regions(regions)
@@ -413,7 +383,8 @@ def _annotate(
         if labels_bwd is not None:
             regions = _split_regions(
                 labels_bwd[shift:shift+seq.N, :].flatten()[:seq.size],
-                strand="-", no_spliced_stop = no_spliced_stop,
+                strand="-",
+                no_spliced_stop=no_spliced_stop,
             )
             if seq.name not in entries_bwd: entries_bwd[seq.name] = []
             entries_bwd[seq.name] += _transcripts_from_regions(regions)
@@ -527,7 +498,7 @@ def _annotate_genome(
             concat_strand_to_reprediction=concat_strand_to_reprediction,
             exon_at_boundary=repredict_exon_at_boundary,
             first_tx_id=first_tx_id,
-            no_spliced_stop = no_spliced_stop,
+            no_spliced_stop=no_spliced_stop,
         )
         # counted first, as postprocessing may remove genes in place
         predicted = sum(1 for _ in group_annotation.genes())
@@ -684,6 +655,9 @@ def annotate_genome(
             information at the end of the annotation, for example
             resource usage only the caller can measure. Defaults to
             None.
+        no_spliced_stop (bool, optional): Set to True if the predicted
+            states are those of the spliced stop model, an HMM created
+            with ``no_spliced_stop=True``. Defaults to False.
     """
     start = clock()
     fasta = Path(fasta)
@@ -719,6 +693,7 @@ def annotate_genome(
         f"reprediction factor: {reprediction_factor}",
         f"repredict exons near boundaries: {log_reab}",
         f"postprocessing: {postprocess is not None}",
+        f"spliced stop model: {no_spliced_stop}",
     ]
     if log_config is not None:
         config_log += log_config
@@ -743,7 +718,7 @@ def annotate_genome(
             repredict_exon_at_boundary=repredict_exon_at_boundary,
             concat_strand_to_reprediction=concat_strand_to_reprediction,
             postprocess=postprocess,
-            no_spliced_stop = no_spliced_stop,
+            no_spliced_stop=no_spliced_stop,
         )
 
     if fasta.suffix == ".gz":

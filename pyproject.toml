@@ -18,7 +18,7 @@ license-files = ["LICENSE"]
 dependencies = ["numpy", "pydantic"]
 
 [project.optional-dependencies]
-tf = ["hidten[tensorflow]"]
+tf = ["hidten[tensorflow]>=1.0.0"]
 plot = ["plotly"]
 
 [project.urls]
