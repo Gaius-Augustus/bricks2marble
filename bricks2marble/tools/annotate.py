@@ -53,11 +53,15 @@ def _split_regions(
     encoded_labels: np.ndarray,
     offset: int = 0,
     strand: Literal["+", "-"] = "+",
+    state_map: np.ndarray | None = None,
 ) -> list[Region]:
     """Splits a sequence of HMM states into a sequence of regions
-    "intergenic", "intron" or "CDS".
+    "intergenic", "intron" or "CDS". A given `state_map` first maps the
+    states to those of the standard gene model.
     """
     arr = np.array(encoded_labels)
+    if state_map is not None:
+        arr = state_map[arr]
     arr = HMM_STATE_AGGREGATION.argmax(1)[arr]
     arr[(arr > 1)] = 2
     change_points = np.where(np.diff(arr) != 0)[0]
@@ -143,19 +147,27 @@ def _annotation_from_dict(
 def _find_mismatches(
     pred: np.ndarray,
     exon_at_boundary: int | None = None,
+    state_map: np.ndarray | None = None,
 ) -> np.ndarray:
+    # states mapped to the same standard state are noncoding or exon
+    # like it, but still disagree where chunks meet, as they may differ
+    # in what can follow them
+    states = pred if state_map is None else state_map[pred]
     mask = np.logical_or(
         pred[:-1, -1] != pred[1:, 0],
-        ~np.isin(pred[:-1, -1], [0, 1, 2, 3]),
+        ~np.isin(states[:-1, -1], [0, 1, 2, 3]),
     )
     if exon_at_boundary is not None:
         mask = np.logical_or(
             mask,
-            np.any(np.isin(pred[:-1, -exon_at_boundary:], [4, 5, 6]), axis=-1),
+            np.any(
+                np.isin(states[:-1, -exon_at_boundary:], [4, 5, 6]),
+                axis=-1,
+            ),
         )
         mask = np.logical_or(
             mask,
-            np.any(np.isin(pred[1:, :exon_at_boundary], [4, 5, 6]), axis=-1),
+            np.any(np.isin(states[1:, :exon_at_boundary], [4, 5, 6]), axis=-1),
         )
     return np.where(mask)[0]
 
@@ -217,6 +229,7 @@ def _annotate(
     exon_at_boundary: int | None = None,
     first_tx_id: int = 1,
     concat_strand_to_reprediction: bool = False,
+    state_map: np.ndarray | None = None,
 ) -> Annotation:
     log_it(f"Start initial prediction of {fasta.N} chunks.")
     labels_fwd, labels_bwd = predict_func(fasta)
@@ -241,6 +254,7 @@ def _annotate(
             mis_fwd = _find_mismatches(
                 labels_fwd[shift:shift+seq.N, :],
                 exon_at_boundary=exon_at_boundary,
+                state_map=state_map,
             ) + shift
         else:
             mis_fwd = np.array([])
@@ -248,6 +262,7 @@ def _annotate(
             mis_bwd = _find_mismatches(
                 labels_bwd[shift:shift+seq.N, :],
                 exon_at_boundary=exon_at_boundary,
+                state_map=state_map,
             ) + shift
         else:
             mis_bwd = np.array([])
@@ -359,6 +374,7 @@ def _annotate(
             regions = _split_regions(
                 labels_fwd[shift:shift+seq.N, :].flatten()[:seq.size],
                 strand="+",
+                state_map=state_map,
             )
             if seq.name not in entries_fwd: entries_fwd[seq.name] = []
             entries_fwd[seq.name] += _transcripts_from_regions(regions)
@@ -367,6 +383,7 @@ def _annotate(
             regions = _split_regions(
                 labels_bwd[shift:shift+seq.N, :].flatten()[:seq.size],
                 strand="-",
+                state_map=state_map,
             )
             if seq.name not in entries_bwd: entries_bwd[seq.name] = []
             entries_bwd[seq.name] += _transcripts_from_regions(regions)
@@ -441,6 +458,7 @@ def _annotate_genome(
     repredict_exon_at_boundary: int | None = None,
     concat_strand_to_reprediction: bool = False,
     postprocess: Callable[[Fasta, Annotation], Annotation] | None = None,
+    state_map: np.ndarray | None = None,
 ) -> _Summary:
     wrapper = textwrap.TextWrapper(
         width=99,
@@ -479,6 +497,7 @@ def _annotate_genome(
             concat_strand_to_reprediction=concat_strand_to_reprediction,
             exon_at_boundary=repredict_exon_at_boundary,
             first_tx_id=first_tx_id,
+            state_map=state_map,
         )
         # counted first, as postprocessing may remove genes in place
         predicted = sum(1 for _ in group_annotation.genes())
@@ -538,6 +557,7 @@ def annotate_genome(
     postprocess: Callable[[Fasta, Annotation], Annotation] | None = None,
     log_config: list[str] | None = None,
     log_summary: Callable[[], list[str]] | None = None,
+    state_map: np.ndarray | None = None,
 ) -> None:
     """Generate a genome annotation of a given fasta file.
 
@@ -634,6 +654,12 @@ def annotate_genome(
             information at the end of the annotation, for example
             resource usage only the caller can measure. Defaults to
             None.
+        state_map (np.ndarray, optional): Maps each state predicted by
+            `predict_func` to a state of the standard gene model with
+            one intron state per frame, by index. Needed for HMMs with
+            additional states, like the spliced stop model, and given by
+            :meth:`bricks2marble.tf.AnnotationHMM.state_map`. Defaults
+            to the predicted states being standard states.
     """
     start = clock()
     fasta = Path(fasta)
@@ -693,6 +719,7 @@ def annotate_genome(
             repredict_exon_at_boundary=repredict_exon_at_boundary,
             concat_strand_to_reprediction=concat_strand_to_reprediction,
             postprocess=postprocess,
+            state_map=state_map,
         )
 
     if fasta.suffix == ".gz":

@@ -1,6 +1,7 @@
 import sys
 from typing import Literal
 
+import numpy as np
 import tensorflow as tf
 from hidten import HMMMode
 from hidten.config import ModelConfig, with_config
@@ -10,6 +11,7 @@ from ...struct.start_stop_codons import get_start_codons, get_stop_codons
 from ..loss import (IntronParameterRegularizer, IRIntronRatioRegularizer,
                     RepeatsNonCodingRegularizer,
                     UncertainPredictionRegularizer)
+from . import spliced_stop
 from .tools import (emission_parameters, emission_parameters_eye,
                     get_nuc_emission_distribution,
                     get_repeats_at_borders_multiplier,
@@ -155,6 +157,14 @@ class AnnotationHMMConfig(ModelConfig):
 
     repeats_at_borders: float | None = None
 
+    no_spliced_stop: bool = False
+    """Uses the spliced stop model, which never predicts a stop codon
+    that is split by an intron. It has more states than the standard
+    gene model but the same parameters, see
+    :mod:`bricks2marble.tf.hmm.spliced_stop`. Requires the stop codons
+    TAA, TAG and TGA. Annotating its predictions requires
+    :meth:`AnnotationHMM.state_map`."""
+
     @property
     def repeats_in_nuc(self) -> bool:
         return (
@@ -164,8 +174,18 @@ class AnnotationHMMConfig(ModelConfig):
         )
 
     @property
-    def n_states(self) -> int:
+    def n_standard_states(self) -> int:
+        """Number of states of the standard gene model, in which all
+        parameters of the HMM are given."""
         return 12 + 3*self.intron_state_chain
+
+    @property
+    def n_states(self) -> int:
+        if self.no_spliced_stop:
+            return len(spliced_stop.layout.state_names(
+                self.intron_state_chain
+            ))
+        return self.n_standard_states
 
     model_config = {"frozen": True, "extra": "forbid"}
 
@@ -198,6 +218,9 @@ class AnnotationHMM(tf.keras.Layer):
             kwargs["stop_codons"] = new_stop_codons
 
         self.config = AnnotationHMMConfig(**kwargs)
+        if self.config.no_spliced_stop:
+            spliced_stop.check_hidten()
+            spliced_stop.check_stop_codons(self.config.stop_codons)
 
         heads = (1 if self.config.compute_heads_sequentially
                  else self.config.heads)
@@ -301,6 +324,9 @@ class AnnotationHMM(tf.keras.Layer):
                 repeats_emitter.trainable = False
                 hmm.add_emitter(repeats_emitter)
 
+            if self.config.no_spliced_stop:
+                self._expand_to_spliced_stop(hmm, heads)
+
             if self.config.compute_heads_sequentially:
                 self.hmm.append(hmm)
             else:
@@ -335,7 +361,7 @@ class AnnotationHMM(tf.keras.Layer):
         if self.config.nudge_repeats_noncoding > 0:
             self.repeats_regularizer = RepeatsNonCodingRegularizer(
                 weight=self.config.nudge_repeats_noncoding,
-                coding_start_index=1+3*self.config.intron_state_chain,
+                coding_start_index=self.state_names().index("E0"),
             )
         if self.config.ir_intron_ratio_regularization > 0:
             self.ir_intron_regularizer = IRIntronRatioRegularizer(
@@ -345,9 +371,70 @@ class AnnotationHMM(tf.keras.Layer):
         if self.config.dropout_heads > 0:
             self.dropout = tf.keras.layers.Dropout(self.config.dropout_heads)
 
+    def _expand_to_spliced_stop(self, hmm: TFHMM, heads: int) -> None:
+        """Turns ``hmm``, set up as the standard gene model, into the
+        spliced stop model. The kernels stay those of the standard
+        model; the expanded activations build the matrices with the
+        additional states from them.
+        """
+        isc = self.config.intron_state_chain
+        transitioner = hmm.transitioner
+        if isinstance(transitioner, GeneTransitioner):
+            transitioner.expansion = spliced_stop.expand_transitions(
+                None, isc,
+            )
+        else:
+            transitioner.activation = spliced_stop.expand_transitions(
+                transitioner.activation, isc,
+            )
+        transitioner.activation_start = spliced_stop.expand_start(
+            transitioner.activation_start, isc,
+        )
+
+        # the stream and prior emitters get their allowed entries in build
+        stream_emitter = hmm.emitter[0]
+        stream_emitter.activation = spliced_stop.expand_emissions(
+            stream_emitter.activation, isc,
+        )
+        left, right = spliced_stop.codon_masks(isc)
+        for nuc_emitter, mask in zip(hmm.emitter[1:3], (left, right)):
+            nuc_emitter.allow = spliced_stop.standard_allow(heads, isc, 65)
+            nuc_emitter.activation = spliced_stop.expand_emissions(
+                nuc_emitter.activation, isc, mask,
+            )
+        if self.config.emitter_prior is not None:
+            prior_emitter = hmm.emitter[3]
+            prior_emitter.activation = spliced_stop.expand_emissions(
+                prior_emitter.activation, isc,
+            )
+        if self.config.repeats_emitter is not None:
+            repeats_emitter = hmm.emitter[-1]
+            repeats_emitter.allow = spliced_stop.standard_allow(heads, isc, 2)
+            repeats_emitter.activation = spliced_stop.expand_emissions(
+                repeats_emitter.activation, isc,
+            )
+
+    def _standard_transition_matrix(self) -> tf.Tensor:
+        """Transition matrices of all heads between the states of the
+        standard gene model, which the transition regularizers expect.
+        """
+        if self.config.compute_heads_sequentially:
+            matrix = tf.concat([
+                hmm.transitioner.matrix() for hmm in self.hmm
+            ], axis=0)
+        else:
+            matrix = self.hmm.transitioner.matrix()
+        if self.config.no_spliced_stop:
+            matrix = spliced_stop.standard_matrix(
+                matrix, self.config.intron_state_chain,
+            )
+        return matrix
+
     def build(self, input_shape: tuple[int | None, ...]) -> None:
         D: int = input_shape[-1]  # type: ignore
-        S = self.config.n_states
+        # emitters are parametrized in the standard model; the spliced
+        # stop model expands them in their activations
+        S = self.config.n_standard_states
         H = 1 if self.config.compute_heads_sequentially else self.config.heads
         isc = self.config.intron_state_chain
 
@@ -391,12 +478,7 @@ class AnnotationHMM(tf.keras.Layer):
             hmm.build(build_shape)
 
         if self.config.intron_regularization > 0:
-            if self.config.compute_heads_sequentially:
-                matrix = tf.concat([
-                    hmm.transitioner.matrix() for hmm in self.hmm
-                ], axis=0)
-            else:
-                matrix = self.hmm.transitioner.matrix()
+            matrix = self._standard_transition_matrix()
             isc = self.config.intron_state_chain
             intron_value = tf.concat([tf.reduce_mean(
                 tf.linalg.diag_part(matrix[i])[1:1+3*isc],
@@ -411,7 +493,24 @@ class AnnotationHMM(tf.keras.Layer):
             self.transition_scorer.build(input_shape)
 
     def state_names(self) -> list[str]:
+        if self.config.no_spliced_stop:
+            return spliced_stop.layout.state_names(
+                self.config.intron_state_chain
+            )
         return state_names(self.config.intron_state_chain)
+
+    def state_map(self) -> np.ndarray:
+        """Index of the state of the standard gene model (with the same
+        intron state chain) that each state of this HMM stands for. For
+        the predicted states of an HMM with one intron state per frame,
+        it is the ``state_map`` of
+        :func:`bricks2marble.tools.annotate_genome`.
+        """
+        if self.config.no_spliced_stop:
+            return spliced_stop.layout.state_map(
+                self.config.intron_state_chain
+            )
+        return np.arange(self.config.n_states)
 
     def preprocess(
         self,
@@ -588,21 +687,9 @@ class AnnotationHMM(tf.keras.Layer):
         if self.config.nudge_repeats_noncoding > 0 and training:
             self.repeats_regularizer(x, r)
         if self.config.intron_regularization > 0 and training:
-            if self.config.compute_heads_sequentially:
-                matrix = tf.concat([
-                    hmm.transitioner.matrix() for hmm in self.hmm
-                ], axis=0)
-            else:
-                matrix = self.hmm.transitioner.matrix()
-            self.intron_regularizer(matrix)
+            self.intron_regularizer(self._standard_transition_matrix())
         if self.config.ir_intron_ratio_regularization > 0 and training:
-            if self.config.compute_heads_sequentially:
-                matrix = tf.concat([
-                    hmm.transitioner.matrix() for hmm in self.hmm
-                ], axis=0)
-            else:
-                matrix = self.hmm.transitioner.matrix()
-            self.ir_intron_regularizer(matrix)
+            self.ir_intron_regularizer(self._standard_transition_matrix())
         return x
 
     def compute_output_shape(

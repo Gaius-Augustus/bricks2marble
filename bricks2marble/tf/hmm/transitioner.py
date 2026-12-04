@@ -7,6 +7,12 @@ from hidten.tf.util import T_TFTensor
 
 class GeneTransitioner(TFTransitioner):
 
+    expansion: Callable[[T_TFTensor], T_TFTensor] | None = None
+    """Applied to the transition matrix of the standard gene model this
+    transitioner builds, to turn it into the matrix of a model with more
+    states, like
+    :func:`bricks2marble.tf.hmm.spliced_stop.expand_transitions`."""
+
     def __init__(
         self,
         initial_exon_len: float,
@@ -44,7 +50,7 @@ class GeneTransitioner(TFTransitioner):
 
     def _build_matrix(
         self,
-        matrix_activation: Callable[[T_TFTensor], T_TFTensor],
+        matrix_activation: Callable[[T_TFTensor], T_TFTensor] | None = None,
         delta: T_TFTensor | None = None,
     ) -> T_TFTensor:
         p = tf.sigmoid(
@@ -63,4 +69,6 @@ class GeneTransitioner(TFTransitioner):
             tf.expand_dims(tf.reshape(A, (15, 15)), 0),
             [self.heads, 1, 1],
         )
+        if self.expansion is not None:
+            A = self.expansion(A)
         return A

@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from bricks2marble.struct import Fasta, Sequence
+from bricks2marble.struct import Fasta, Sequence, spliced_stop
 from bricks2marble.tools import annotate_genome
 from bricks2marble.tools.annotate import (Region, _annotate,
                                           _annotation_from_dict,
@@ -783,3 +783,65 @@ def test_format_duration_leaves_out_zero_units(seconds, expected):
 ])
 def test_gene_count_uses_thousands_separators(n, expected):
     assert _gene_count(n) == expected
+
+
+# -------------------------------------------------------------------- #
+# Predicted states mapped to standard states, by the example of the
+# spliced stop model
+# -------------------------------------------------------------------- #
+_MAP = spliced_stop.state_map()
+# the states of the spliced stop model that are no copies, indexed by
+# the standard state they stand for
+_NSS = spliced_stop.standard_states()
+_NSS_NAMES = spliced_stop.state_names()
+
+
+def _nss(name: str) -> int:
+    return _NSS_NAMES.index(name)
+
+
+def test_split_regions_maps_states():
+    # the gene of test_split_regions_aggregates_hmm_states, with its
+    # intron in lane 4, a copy of lane 0
+    states = np.array(
+        3*[0] + [7, 5, 6, 4] + [8] + 4*[1] + [11] + [4, 5] + [14] + 3*[0]
+    )
+    states_nss = _NSS[states]
+    states_nss[7:13] = [_nss("EI4")] + 4*[_nss("I40")] + [_nss("IE4")]
+    regions = _split_regions(states_nss, state_map=_MAP)
+    assert regions == _split_regions(states)
+
+
+def test_find_mismatches_compares_unmapped_states():
+    # both chunks are in intron frame 0 at the boundary, but in different
+    # lanes, which emit different codons after the intron
+    I00, I40, E0 = _nss("I00"), _nss("I40"), _nss("E0")
+    pred = np.array([[0, I40], [I40, I40], [I00, 0]])
+    assert _find_mismatches(pred, state_map=_MAP).tolist() == [1]
+    pred = np.array([[E0, I40], [I40, 0]])
+    assert _find_mismatches(pred, state_map=_MAP).size == 0
+    assert _find_mismatches(
+        pred, exon_at_boundary=2, state_map=_MAP,
+    ).tolist() == [0]
+
+
+def test_annotate_maps_states():
+    def predict_nss(fasta):
+        fwd, bwd = _example_predict(fasta)
+        fwd, bwd = _NSS[fwd], _NSS[bwd]
+        # move the first intron of seq_0 on the forward strand to lane 5
+        for name in ("EI", "I", "IE"):
+            old, new = (
+                _nss(f"{name}{k}0" if name == "I" else f"{name}{k}")
+                for k in (0, 5)
+            )
+            fwd[0][fwd[0] == old] = new
+        return fwd, bwd
+
+    ann = _annotate(
+        _example_fasta(), predict_func=predict_nss, state_map=_MAP,
+    )
+    assert _genes(ann) == _genes(
+        _annotate(_example_fasta(), predict_func=_example_predict)
+    )
+
