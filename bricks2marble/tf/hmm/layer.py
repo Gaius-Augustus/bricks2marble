@@ -1,6 +1,7 @@
 import sys
 from typing import Literal
 
+import numpy as np
 import tensorflow as tf
 from hidten import HMMMode
 from hidten.config import ModelConfig, with_config
@@ -161,7 +162,8 @@ class AnnotationHMMConfig(ModelConfig):
     that is split by an intron. It has more states than the standard
     gene model but the same parameters, see
     :mod:`bricks2marble.tf.hmm.spliced_stop`. Requires the stop codons
-    TAA, TAG and TGA."""
+    TAA, TAG and TGA. Annotating its predictions requires
+    :meth:`AnnotationHMM.state_map`."""
 
     @property
     def repeats_in_nuc(self) -> bool:
@@ -496,6 +498,19 @@ class AnnotationHMM(tf.keras.Layer):
                 self.config.intron_state_chain
             )
         return state_names(self.config.intron_state_chain)
+
+    def state_map(self) -> np.ndarray:
+        """Index of the state of the standard gene model (with the same
+        intron state chain) that each state of this HMM stands for. For
+        the predicted states of an HMM with one intron state per frame,
+        it is the ``state_map`` of
+        :func:`bricks2marble.tools.annotate_genome`.
+        """
+        if self.config.no_spliced_stop:
+            return spliced_stop.layout.state_map(
+                self.config.intron_state_chain
+            )
+        return np.arange(self.config.n_states)
 
     def preprocess(
         self,

@@ -70,6 +70,17 @@ def test_stop_codons_are_checked():
         AnnotationHMM(no_spliced_stop=True, translation_table=4)
 
 
+@pytest.mark.parametrize("isc", [1, 2])
+def test_state_map_of_the_hmm(isc):
+    standard = AnnotationHMM(intron_state_chain=isc)
+    assert np.array_equal(
+        standard.state_map(), np.arange(standard.config.n_states),
+    )
+    nss = AnnotationHMM(no_spliced_stop=True, intron_state_chain=isc)
+    assert np.array_equal(nss.state_map(), layout.state_map(isc))
+    assert nss.state_map().size == nss.config.n_states
+
+
 def _genes_with_spliced_stops(rng, T):
     """Noisy class probabilities of a path through the standard model
     and nucleotides that match it. All codons split by an intron are
@@ -150,7 +161,7 @@ def test_viterbi_never_predicts_spliced_stops():
     nss = _built(no_spliced_stop=True, **config)
     states = np.asarray(standard(x, nuc, mode=HMMMode.VITERBI))[..., 0]
     states_nss = np.asarray(nss(x, nuc, mode=HMMMode.VITERBI))[..., 0]
-    states_nss = layout.state_map()[states_nss]
+    states_nss = nss.state_map()[states_nss]
 
     stops = [_internal_stop_codons(s, n) for s, n in zip(states, nuc)]
     stops_nss = [_internal_stop_codons(s, n) for s, n in zip(states_nss, nuc)]

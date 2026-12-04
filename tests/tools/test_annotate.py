@@ -786,8 +786,10 @@ def test_gene_count_uses_thousands_separators(n, expected):
 
 
 # -------------------------------------------------------------------- #
-# Predictions of the spliced stop model
+# Predicted states mapped to standard states, by the example of the
+# spliced stop model
 # -------------------------------------------------------------------- #
+_MAP = spliced_stop.state_map()
 # the states of the spliced stop model that are no copies, indexed by
 # the standard state they stand for
 _NSS = spliced_stop.standard_states()
@@ -798,7 +800,7 @@ def _nss(name: str) -> int:
     return _NSS_NAMES.index(name)
 
 
-def test_split_regions_spliced_stop_copies():
+def test_split_regions_maps_states():
     # the gene of test_split_regions_aggregates_hmm_states, with its
     # intron in lane 4, a copy of lane 0
     states = np.array(
@@ -806,24 +808,24 @@ def test_split_regions_spliced_stop_copies():
     )
     states_nss = _NSS[states]
     states_nss[7:13] = [_nss("EI4")] + 4*[_nss("I40")] + [_nss("IE4")]
-    regions = _split_regions(states_nss, no_spliced_stop=True)
+    regions = _split_regions(states_nss, state_map=_MAP)
     assert regions == _split_regions(states)
 
 
-def test_find_mismatches_spliced_stop_copies_disagree():
+def test_find_mismatches_compares_unmapped_states():
     # both chunks are in intron frame 0 at the boundary, but in different
     # lanes, which emit different codons after the intron
     I00, I40, E0 = _nss("I00"), _nss("I40"), _nss("E0")
     pred = np.array([[0, I40], [I40, I40], [I00, 0]])
-    assert _find_mismatches(pred, no_spliced_stop=True).tolist() == [1]
+    assert _find_mismatches(pred, state_map=_MAP).tolist() == [1]
     pred = np.array([[E0, I40], [I40, 0]])
-    assert _find_mismatches(pred, no_spliced_stop=True).size == 0
+    assert _find_mismatches(pred, state_map=_MAP).size == 0
     assert _find_mismatches(
-        pred, exon_at_boundary=2, no_spliced_stop=True,
+        pred, exon_at_boundary=2, state_map=_MAP,
     ).tolist() == [0]
 
 
-def test_annotate_spliced_stop_states():
+def test_annotate_maps_states():
     def predict_nss(fasta):
         fwd, bwd = _example_predict(fasta)
         fwd, bwd = _NSS[fwd], _NSS[bwd]
@@ -837,8 +839,22 @@ def test_annotate_spliced_stop_states():
         return fwd, bwd
 
     ann = _annotate(
-        _example_fasta(), predict_func=predict_nss, no_spliced_stop=True,
+        _example_fasta(), predict_func=predict_nss, state_map=_MAP,
     )
     assert _genes(ann) == _genes(
         _annotate(_example_fasta(), predict_func=_example_predict)
     )
+
+
+@pytest.mark.parametrize("state_map", [None, list(range(15))])
+def test_annotate_genome_logs_state_map_only_if_given(tmp_path, state_map):
+    annotate_genome(
+        fasta=_write_fasta(tmp_path / "genome.fa"),
+        predict_func=_one_gene_predict,
+        output=tmp_path / "out.gtf",
+        T_max=100,
+        min_sequence_size=None,
+        state_map=state_map,
+    )
+    log = (tmp_path / "out.log").read_text()
+    assert ("state map: [0, 1, 2," in log) == (state_map is not None)
